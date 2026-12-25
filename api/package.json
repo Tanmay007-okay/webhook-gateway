@@ -1,0 +1,9 @@
+{
+  "name": "webhook-gateway-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Webhook gateway API service",
+  "scripts": {},
+  "dependencies": {},
+  "devDependencies": {}
+}

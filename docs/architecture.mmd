@@ -1,0 +1,26 @@
+flowchart LR
+    ES["Event Sources<br/>(Apps / Test Sender)"]
+    GW["API Gateway<br/>POST /v1/events<br/>server.ts · returns 202"]
+    MQ[("Message Queue<br/>PostgreSQL: deliveries<br/>FOR UPDATE SKIP LOCKED")]
+    EP["Event Processor<br/>Worker + HMAC-SHA256 Signer<br/>worker.ts · crypto.ts"]
+    SE["Subscriber Endpoints<br/>External URL or /mock-target<br/>5s AbortSignal timeout"]
+    RH{"Retry Handler<br/>2xx or retries left?"}
+    OK(["Succeeded<br/>status = 'succeeded'"])
+    DLQ[("Dead Letter Queue<br/>status = 'dlq'")]
+    RP["Replay API<br/>POST /v1/deliveries/:id/replay<br/>Atomic DLQ guard (409 otherwise)"]
+    LOG[("Audit Log<br/>delivery_attempts")]
+    SW["Stale-Lock Sweeper<br/>locked_at older than 2 min"]
+
+    ES -->|"JSON event"| GW
+    GW -->|"INSERT pending"| MQ
+    MQ -->|"Claim batch (LIMIT 10)"| EP
+    EP -->|"POST rawBody + HMAC headers"| SE
+    SE -->|"Status / timeout / error"| RH
+    EP -.->|"Write attempt receipt"| LOG
+
+    RH -->|"2xx OK"| OK
+    RH -->|"Non-2xx & retries left<br/>retrying + backoff + jitter"| MQ
+    RH -->|"Non-2xx & max attempts hit"| DLQ
+    DLQ -->|"Manual replay"| RP
+    RP -->|"Reset to pending, attempts = 0"| MQ
+    SW -.->|"Flip stuck processing to retrying"| MQ
