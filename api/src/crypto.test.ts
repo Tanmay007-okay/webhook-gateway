@@ -70,6 +70,8 @@ describe("crypto HMAC signing and verification", () => {
       isTimestampFresh(String(NOW - MAX_TIMESTAMP_DRIFT_SECONDS), NOW),
       true
     );
+    const futureBoundaryValid = String(NOW + MAX_TIMESTAMP_DRIFT_SECONDS);
+    assert.equal(isTimestampFresh(futureBoundaryValid, NOW), true);
   });
 
   it("rejects non-numeric, empty, or negative timestamp headers", () => {
