@@ -43,8 +43,318 @@ const chaosSchema = z.object({
   failRate: z.number().min(0).max(100),
 });
 
+const deliveryStatusSchema = z.enum([
+  "pending",
+  "processing",
+  "retrying",
+  "succeeded",
+  "dlq",
+]);
+
+const nonNegativeIntQuery = (max?: number) =>
+  z
+    .string()
+    .regex(/^\d+$/, "Must be a non-negative integer")
+    .transform((val) => Number.parseInt(val, 10))
+    .refine((n) => Number.isSafeInteger(n) && (max === undefined || n <= max), {
+      message: max === undefined ? "Invalid integer" : `Must be at most ${max}`,
+    });
+
+const positiveIntQuery = (min: number, max: number) =>
+  z
+    .string()
+    .regex(/^\d+$/, "Must be an integer")
+    .transform((val) => Number.parseInt(val, 10))
+    .refine((n) => Number.isSafeInteger(n) && n >= min && n <= max, {
+      message: `Must be an integer between ${min} and ${max}`,
+    });
+
+const endpointsQuerySchema = z.object({
+  activeOnly: z.enum(["true", "false"]).default("true"),
+});
+
+const listDeliveriesQuerySchema = z.object({
+  status: deliveryStatusSchema.optional(),
+  endpointId: uuidSchema.optional(),
+  eventType: z.string().min(1).max(128).optional(),
+  limit: positiveIntQuery(1, 100).default(25),
+  offset: nonNegativeIntQuery().default(0),
+});
+
+const metricsSummaryQuerySchema = z.object({
+  windowHours: positiveIntQuery(1, 168).optional(),
+});
+
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ ok: true, mockFailRate });
+});
+
+app.get("/v1/endpoints", async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = endpointsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid query parameters", details: parsed.error.issues });
+    return;
+  }
+
+  const { activeOnly } = parsed.data;
+
+  try {
+    const query =
+      activeOnly === "true"
+        ? `SELECT id, workspace_id, url, is_active, created_at
+           FROM endpoints
+           WHERE is_active = TRUE
+           ORDER BY created_at DESC`
+        : `SELECT id, workspace_id, url, is_active, created_at
+           FROM endpoints
+           ORDER BY created_at DESC`;
+
+    const result = await pool.query<{
+      id: string;
+      workspace_id: string;
+      url: string;
+      is_active: boolean;
+      created_at: string;
+    }>(query);
+
+    res.status(200).json({ endpoints: result.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/v1/deliveries", async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = listDeliveriesQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid query parameters", details: parsed.error.issues });
+    return;
+  }
+
+  const { status, endpointId, eventType, limit, offset } = parsed.data;
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (status !== undefined) {
+    params.push(status);
+    conditions.push(`d.status = $${params.length}`);
+  }
+  if (endpointId !== undefined) {
+    params.push(endpointId);
+    conditions.push(`d.endpoint_id = $${params.length}`);
+  }
+  if (eventType !== undefined) {
+    params.push(eventType);
+    conditions.push(`d.event_type = $${params.length}`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  try {
+    const countResult = await pool.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM deliveries d ${whereClause}`,
+      params
+    );
+
+    const listParams = [...params, limit, offset];
+    const listResult = await pool.query<{
+      id: string;
+      workspace_id: string;
+      endpoint_id: string;
+      endpoint_url: string;
+      event_type: string;
+      status: string;
+      attempt_count: number;
+      max_attempts: number;
+      next_retry_at: string;
+      locked_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT
+         d.id,
+         d.workspace_id,
+         d.endpoint_id,
+         e.url AS endpoint_url,
+         d.event_type,
+         d.status,
+         d.attempt_count,
+         d.max_attempts,
+         d.next_retry_at,
+         d.locked_at,
+         d.created_at
+       FROM deliveries d
+       JOIN endpoints e ON e.id = d.endpoint_id
+       ${whereClause}
+       ORDER BY d.created_at DESC, d.id DESC
+       LIMIT $${params.length + 1}
+       OFFSET $${params.length + 2}`,
+      listParams
+    );
+
+    res.status(200).json({
+      deliveries: listResult.rows,
+      total: countResult.rows[0].total,
+      limit,
+      offset,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/v1/deliveries/:id", async (req: Request, res: Response, next: NextFunction) => {
+  const idParsed = uuidSchema.safeParse(req.params.id);
+  if (!idParsed.success) {
+    res.status(400).json({ error: "Invalid delivery UUID" });
+    return;
+  }
+
+  const deliveryId = idParsed.data;
+
+  try {
+    const deliveryResult = await pool.query<{
+      id: string;
+      workspace_id: string;
+      endpoint_id: string;
+      endpoint_url: string;
+      event_type: string;
+      payload: unknown;
+      status: string;
+      attempt_count: number;
+      max_attempts: number;
+      next_retry_at: string;
+      locked_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT
+         d.id,
+         d.workspace_id,
+         d.endpoint_id,
+         e.url AS endpoint_url,
+         d.event_type,
+         d.payload,
+         d.status,
+         d.attempt_count,
+         d.max_attempts,
+         d.next_retry_at,
+         d.locked_at,
+         d.created_at
+       FROM deliveries d
+       JOIN endpoints e ON e.id = d.endpoint_id
+       WHERE d.id = $1`,
+      [deliveryId]
+    );
+
+    if (!deliveryResult.rowCount) {
+      res.status(404).json({ error: "Delivery not found" });
+      return;
+    }
+
+    const attemptsResult = await pool.query<{
+      id: string;
+      delivery_id: string;
+      attempt_number: number;
+      response_status: number | null;
+      response_body: string | null;
+      duration_ms: number | null;
+      error_message: string | null;
+      attempted_at: string;
+    }>(
+      `SELECT
+         id,
+         delivery_id,
+         attempt_number,
+         response_status,
+         response_body,
+         duration_ms,
+         error_message,
+         attempted_at
+       FROM delivery_attempts
+       WHERE delivery_id = $1
+       ORDER BY attempted_at ASC, id ASC`,
+      [deliveryId]
+    );
+
+    res.status(200).json({
+      delivery: deliveryResult.rows[0],
+      attempts: attemptsResult.rows,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = metricsSummaryQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid query parameters", details: parsed.error.issues });
+    return;
+  }
+
+  const { windowHours } = parsed.data;
+  const params: unknown[] = windowHours !== undefined ? [windowHours] : [];
+  const deliveryWhere =
+    windowHours !== undefined
+      ? "WHERE created_at >= NOW() - make_interval(hours => $1)"
+      : "";
+  const attemptWhere =
+    windowHours !== undefined
+      ? "WHERE attempted_at >= NOW() - make_interval(hours => $1)"
+      : "";
+
+  try {
+    const countsResult = await pool.query<{
+      total: number;
+      pending: number;
+      processing: number;
+      retrying: number;
+      succeeded: number;
+      dlq: number;
+    }>(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+         COUNT(*) FILTER (WHERE status = 'processing')::int AS processing,
+         COUNT(*) FILTER (WHERE status = 'retrying')::int AS retrying,
+         COUNT(*) FILTER (WHERE status = 'succeeded')::int AS succeeded,
+         COUNT(*) FILTER (WHERE status = 'dlq')::int AS dlq
+       FROM deliveries
+       ${deliveryWhere}`,
+      params
+    );
+
+    const latencyResult = await pool.query<{ avg_latency_ms: string | null }>(
+      `SELECT AVG(duration_ms) AS avg_latency_ms
+       FROM delivery_attempts
+       ${attemptWhere}`,
+      params
+    );
+
+    const counts = countsResult.rows[0];
+    const terminalCount = counts.succeeded + counts.dlq;
+    const successRate =
+      terminalCount > 0
+        ? Number(((counts.succeeded / terminalCount) * 100).toFixed(1))
+        : null;
+    const rawAvgLatency = latencyResult.rows[0].avg_latency_ms;
+    const avgLatencyMs =
+      rawAvgLatency === null ? null : Math.round(Number(rawAvgLatency));
+
+    res.status(200).json({
+      total: counts.total,
+      byStatus: {
+        pending: counts.pending,
+        processing: counts.processing,
+        retrying: counts.retrying,
+        succeeded: counts.succeeded,
+        dlq: counts.dlq,
+      },
+      successRate,
+      avgLatencyMs,
+      mockFailRate,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post("/v1/events", async (req: Request, res: Response, next: NextFunction) => {
