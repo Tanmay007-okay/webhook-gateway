@@ -138,7 +138,11 @@ export function ControlsPanel({
               <select
                 className="select-input"
                 value={endpointId}
-                onChange={(e) => setEndpointId(e.target.value)}
+                onChange={(e) => {
+                  setEndpointId(e.target.value);
+                  setEventError(null);
+                  setEventSuccess(null);
+                }}
                 disabled={activeEndpoints.length === 0}
               >
                 {activeEndpoints.length === 0 ? (
@@ -159,7 +163,11 @@ export function ControlsPanel({
                 type="text"
                 className="text-input"
                 value={eventType}
-                onChange={(e) => setEventType(e.target.value)}
+                onChange={(e) => {
+                  setEventType(e.target.value);
+                  setEventError(null);
+                  setEventSuccess(null);
+                }}
                 placeholder="payment.succeeded"
                 maxLength={128}
               />
@@ -172,7 +180,11 @@ export function ControlsPanel({
               className="textarea-input mono"
               rows={4}
               value={payloadText}
-              onChange={(e) => setPayloadText(e.target.value)}
+              onChange={(e) => {
+                setPayloadText(e.target.value);
+                setEventError(null);
+                setEventSuccess(null);
+              }}
               spellCheck={false}
             />
           </label>

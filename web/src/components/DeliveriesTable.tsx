@@ -128,7 +128,7 @@ export function DeliveriesTable({
         </label>
 
         <label className="filter-field filter-grow">
-          <span>Event type (exact)</span>
+          <span>Event type (exact, case-sensitive)</span>
           <input
             type="text"
             className="text-input"

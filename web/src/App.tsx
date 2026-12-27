@@ -94,6 +94,7 @@ export function App() {
     if (!hasRetryingRows || !isVisible) {
       return;
     }
+    setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [hasRetryingRows, isVisible]);
@@ -237,6 +238,12 @@ export function App() {
 
   // Auto-poll the open drawer ONLY while status is non-terminal and tab is visible.
   const openStatus = detail?.delivery.status ?? null;
+  useEffect(() => {
+    if (openStatus !== null && isTerminalStatus(openStatus)) {
+      setReplayMessage((prev) => (prev?.tone === "success" ? null : prev));
+    }
+  }, [openStatus]);
+
   useEffect(() => {
     if (
       !selectedId ||

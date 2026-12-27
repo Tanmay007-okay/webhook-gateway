@@ -232,6 +232,10 @@ export function DeliveryDrawer({
                           ? `HTTP ${attempt.response_status}`
                           : "Network / Timeout";
 
+                      const showErrorMessage =
+                        Boolean(attempt.error_message) &&
+                        attempt.error_message !== statusLabel;
+
                       return (
                         <li key={attempt.id} className="attempt-card">
                           <div className="attempt-header">
@@ -254,7 +258,7 @@ export function DeliveryDrawer({
 
                           <div className="attempt-meta tabular">
                             <span>{formatTimestamp(attempt.attempted_at)}</span>
-                            {attempt.error_message && (
+                            {showErrorMessage && (
                               <span className="attempt-error">
                                 {attempt.error_message}
                               </span>

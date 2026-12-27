@@ -270,7 +270,7 @@ app.get("/v1/deliveries/:id", async (req: Request, res: Response, next: NextFunc
          attempted_at
        FROM delivery_attempts
        WHERE delivery_id = $1
-       ORDER BY attempted_at ASC, id ASC`,
+       ORDER BY attempted_at ASC, attempt_number ASC, id ASC`,
       [deliveryId]
     );
 
