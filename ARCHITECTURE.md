@@ -37,7 +37,7 @@
        setting status='processing', locked_at=NOW(), and incrementing attempt_count.
     4. Event Processor serializes JSON.stringify(payload) ONCE into rawBody,
        signs "${timestamp}.${rawBody}" with HMAC-SHA256 using the endpoint secret,
-       and POSTs rawBody to endpoint.url with AbortSignal.timeout(5000).
+       and POSTs rawBody to endpoint.url with AbortSignal.timeout(10000).
        Headers: Content-Type: application/json, X-Webhook-Timestamp (Unix seconds),
        X-Webhook-Signature (hex digest).
     5. Every attempt writes an immutable receipt row to delivery_attempts
@@ -45,8 +45,8 @@
     6. Retry Handler outcomes:
        - 2xx response -> status='succeeded', locked_at=NULL.
        - Failure and attempt_count < max_attempts -> status='retrying', locked_at=NULL,
-         next_retry_at = NOW() + (5000 * 3^(attempt_count - 1) + random(0..1999)) ms.
-         (Targets roughly 5s, 15s, 45s, 135s + jitter to avoid thundering herds.)
+         next_retry_at = NOW() + min(60000, min(60000, 1000 * 2^(attempt_count - 1)) + round(random(0..1) * 1000)) ms.
+         (Targets roughly 1s, 2s, 4s, 8s, 16s, 32s, capped at 60s, with 0..1000ms bounded jitter to avoid thundering herds.)
        - Failure and attempt_count >= max_attempts -> status='dlq', locked_at=NULL.
     7. Manual Replay: POST /v1/deliveries/:id/replay runs an atomic UPDATE guarded
        by WHERE id = $1 AND status = 'dlq' resetting status='pending',
