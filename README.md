@@ -8,24 +8,22 @@ Self-hosted, PostgreSQL-backed webhook delivery engine and replay console featur
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-13%2B-4169E1?logo=postgresql&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=000000)
 ![Vite](https://img.shields.io/badge/Vite-6-646CFF?logo=vite&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
 Repository: [github.com/Tanmay007-okay/webhook-gateway](https://github.com/Tanmay007-okay/webhook-gateway)
 
 ## Dashboard Preview
 
-Screenshots are intentionally omitted until captured locally so no broken image links appear on GitHub. Drop captures into `docs/screenshots/` and uncomment the embeds below.
+### Operations Console Overview
+![Webhook Gateway dashboard showing API Online health, KPI summary cards, Trigger Event and Mock Target Chaos controls, and deliveries table with DLQ and Succeeded events](docs/screenshots/dashboard-overview.png)
 
-<!--
-![Dashboard Overview](docs/screenshots/dashboard-overview.png)
-![Delivery Drawer and Replay](docs/screenshots/delivery-drawer-replay.png)
-![Chaos to DLQ Demo](docs/screenshots/chaos-dlq-demo.gif)
+### Delivery Details Drawer & Replay History
+![Delivery Details slide-over drawer showing subscription.renewed payload and chronological HTTP 503, HTTP 503, and replayed HTTP 200 attempt history](docs/screenshots/delivery-drawer-replay.png)
+
+<!-- Optional demo GIF slot (add docs/screenshots/chaos-dlq-demo.gif to enable):
+### Chaos to DLQ Replay Demo
+![Chaos to DLQ replay demo GIF](docs/screenshots/chaos-dlq-demo.gif)
 -->
-
-| File | View to Capture | Recommended Ratio |
-| --- | --- | --- |
-| `docs/screenshots/dashboard-overview.png` | Header (`API Online`), KPI cards, Trigger Event & Chaos controls, and Deliveries table with mixed statuses | `16:9` (e.g. `1440×810`) |
-| `docs/screenshots/delivery-drawer-replay.png` | Open Delivery Details drawer showing payload, `Replay Delivery`, and chronological `503 -> 503 -> 200` attempts | `16:9` (e.g. `1440×810`) |
-| `docs/screenshots/chaos-dlq-demo.gif` | Short loop: set Chaos `100%` -> watch retry countdown -> hit `DLQ` -> set `0%` -> replay to `Succeeded` | `16:9` (8–15 seconds) |
 
 ## Architecture
 
@@ -234,3 +232,7 @@ webhook-gateway/
 | `truncateText` slices `response_body` & `error_message` to `1024` chars | Bounds row growth in `delivery_attempts` | Multi-byte UTF-8 characters can exceed 1 KB in bytes; truncate by UTF-8 byte length if strict byte caps are required |
 | Two sequential `SELECT` queries on `GET /v1/deliveries/:id` | Simple and readable for single-delivery inspection | Wrap in a `REPEATABLE READ` snapshot if atomic consistency between delivery status and attempt rows matters during active retries |
 | Open local API (no auth/SSRF guards) | Fast local demo against seeded `/mock-target` | Before multi-tenant production: add API key auth (SHA-256 hashed, RBAC), SSRF egress blocking/allowlists, TLS-only targets, and secret rotation |
+
+## License
+
+Released under the [MIT License](./LICENSE). Copyright (c) 2026 Tanmay Joshi.
