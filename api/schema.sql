@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
         CHECK (status IN ('pending', 'processing', 'retrying', 'succeeded', 'dlq')),
     attempt_count INT NOT NULL DEFAULT 0,
     max_attempts INT NOT NULL DEFAULT 5,
+    idempotency_key TEXT,
     next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     locked_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -57,6 +58,14 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_status_created_id
 
 CREATE INDEX IF NOT EXISTS idx_delivery_attempts_attempted_at
     ON delivery_attempts (attempted_at);
+
+-- Idempotent upgrade statements for existing databases
+ALTER TABLE deliveries
+    ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_endpoint_idempotency
+    ON deliveries (endpoint_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 
 -- Idempotent demo seed data
 INSERT INTO workspaces (id, name)

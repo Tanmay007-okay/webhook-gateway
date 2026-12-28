@@ -35,6 +35,7 @@ export function ControlsPanel({
 }: ControlsPanelProps) {
   const [endpointId, setEndpointId] = useState("");
   const [eventType, setEventType] = useState("payment.succeeded");
+  const [idempotencyKey, setIdempotencyKey] = useState("");
   const [payloadText, setPayloadText] = useState(DEFAULT_PAYLOAD);
   const [eventError, setEventError] = useState<string | null>(null);
   const [eventSuccess, setEventSuccess] = useState<string | null>(null);
@@ -85,15 +86,30 @@ export function ControlsPanel({
       return;
     }
 
+    const trimmedKey = idempotencyKey.trim();
+    if (trimmedKey.length > 128) {
+      setEventError("Idempotency-Key must be at most 128 characters.");
+      return;
+    }
+
     setSubmittingEvent(true);
     try {
-      const created = await createEvent({
-        endpointId,
-        eventType: trimmedEventType,
-        payload: parsedPayload,
-      });
-      setEventSuccess(`Queued delivery ${created.id}`);
-      onEventCreated(created.id);
+      const { statusCode, data } = await createEvent(
+        {
+          endpointId,
+          eventType: trimmedEventType,
+          payload: parsedPayload,
+        },
+        trimmedKey || undefined
+      );
+      if (data.deduplicated) {
+        setEventSuccess(
+          `Duplicate Idempotency-Key — returned existing delivery ${data.id} (${statusCode})`
+        );
+      } else {
+        setEventSuccess(`Queued new delivery ${data.id} (${statusCode})`);
+      }
+      onEventCreated(data.id);
     } catch (err) {
       setEventError(
         err instanceof ApiError || err instanceof Error
@@ -173,6 +189,22 @@ export function ControlsPanel({
               />
             </label>
           </div>
+
+          <label className="form-field">
+            <span>Idempotency Key (optional)</span>
+            <input
+              type="text"
+              className="text-input mono"
+              value={idempotencyKey}
+              onChange={(e) => {
+                setIdempotencyKey(e.target.value);
+                setEventError(null);
+                setEventSuccess(null);
+              }}
+              placeholder="evt_order_4821_v1"
+              maxLength={128}
+            />
+          </label>
 
           <label className="form-field">
             <span>Payload (JSON object)</span>

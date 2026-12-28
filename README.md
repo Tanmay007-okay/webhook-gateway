@@ -42,9 +42,12 @@ Event ingestion (`server.ts`) never performs outbound `fetch()` calls. The API g
 ## Core Engineering Highlights
 
 - **HMAC-SHA256 & Replay Protection (`api/src/crypto.ts`, `api/src/server.ts`):**
-  - The worker serializes `JSON.stringify(payload)` once into `rawBody`, signs `${timestamp}.${rawBody}` with HMAC-SHA256, and transmits that exact string with `X-Webhook-Timestamp` (Unix seconds) and `X-Webhook-Signature` (64-char hex digest).
-  - `/mock-target` captures exact wire bytes via `express.json({ verify })`, checks timestamp drift within `300s` (`MAX_TIMESTAMP_DRIFT_SECONDS`), validates hex format, and compares digests using `crypto.timingSafeEqual` after buffer length verification.
+  - The worker serializes `JSON.stringify(payload)` once into `rawBody`, signs `${timestamp}.${rawBody}` with HMAC-SHA256, and transmits that exact string with `X-Webhook-Delivery-Id` (stable delivery UUID across retries/replays), `X-Webhook-Timestamp` (Unix seconds), and `X-Webhook-Signature` (64-char hex digest).
+  - `/mock-target` captures exact wire bytes via `express.json({ verify })`, checks timestamp drift within `300s` (`MAX_TIMESTAMP_DRIFT_SECONDS`), validates hex format, compares digests using `crypto.timingSafeEqual` after buffer length verification, and echoes `deliveryId` in its `200` JSON response.
   - All read endpoints explicitly project columns to exclude `endpoints.secret`.
+- **Inbound `Idempotency-Key` Deduplication (`POST /v1/events`):**
+  - Optional `Idempotency-Key` header (`1..128` trimmed characters, no control chars or duplicate header arrays) backed by partial unique index `idx_deliveries_endpoint_idempotency` on `(endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+  - Uses atomic `INSERT ... ON CONFLICT DO NOTHING` (no check-then-insert race): new inserts return `202` (`deduplicated: false`), while duplicate keys for the same endpoint return `200` (`deduplicated: true`) with the existing delivery `id` and `status`.
 - **Safe Concurrent Queue (`api/src/worker.ts`):**
   - Each poll tick (`WORKER_POLL_MS`, default `1500`; `WORKER_BATCH_SIZE`, default `10`) runs a stale-lock sweeper resetting rows stuck in `'processing'` with `locked_at < NOW() - INTERVAL '2 minutes'` back to `'retrying'`.
   - Due rows are claimed inside a dedicated `pg` client transaction (`BEGIN` -> `SELECT ... WHERE status IN ('pending', 'retrying') AND next_retry_at <= NOW() ORDER BY next_retry_at ASC, id ASC LIMIT $1 FOR UPDATE SKIP LOCKED` -> `UPDATE ... SET status = 'processing', locked_at = NOW(), attempt_count = d.attempt_count + 1` -> `COMMIT`), preventing duplicate claims across concurrent workers.
@@ -136,7 +139,7 @@ Open **http://localhost:5173** in your browser.
 
 ```powershell
 npm --prefix api run typecheck
-npm --prefix api test              # 16/16 passing (crypto.test.ts + worker.test.ts)
+npm --prefix api test              # 19/19 passing (crypto.test.ts + worker.test.ts, DB-free)
 npm --prefix web run typecheck
 npm --prefix web run build
 ```
@@ -169,7 +172,7 @@ All UUID path/query parameters are validated with the PostgreSQL-compatible hex 
 | `GET` | `/v1/deliveries` | `?status=&endpointId=&eventType=&limit=1..100&offset>=0` | `200`, `400` | Returns `{ deliveries, total, limit, offset }`; includes `endpoint_url`, omits `payload` and `secret` |
 | `GET` | `/v1/deliveries/:id` | `:id` UUID | `200`, `400`, `404` | Returns `{ delivery, attempts }` (`payload` included, `secret` omitted; attempts ordered `attempted_at ASC, attempt_number ASC, id ASC`) |
 | `GET` | `/v1/metrics/summary` | `?windowHours=1..168` (optional) | `200`, `400` | Returns `{ total, byStatus, successRate, avgLatencyMs, p50LatencyMs, p95LatencyMs, mockFailRate }` (`null` when no non-null durations exist) |
-| `POST` | `/v1/events` | `{ endpointId, eventType, payload }` | `202`, `400`, `404` | Inserts `'pending'` row and returns immediately; rejects inactive/unknown endpoints |
+| `POST` | `/v1/events` | `{ endpointId, eventType, payload }`, optional `Idempotency-Key` header | `202`, `200`, `400`, `404` | Inserts `'pending'` row (`202`) or returns existing row (`200`, `deduplicated: true`) on duplicate `(endpoint_id, idempotency_key)` |
 | `POST` | `/v1/deliveries/:id/replay` | `:id` UUID | `200`, `400`, `404`, `409` | Atomic `'dlq'` -> `'pending'` reset (`attempt_count = 0`) |
 | `POST` | `/mock-chaos` | `{ failRate: 0..100 }` | `200`, `400` | Updates in-memory `mockFailRate` for `/mock-target` |
 | `POST` | `/mock-target` | `X-Webhook-Timestamp`, `X-Webhook-Signature`, raw JSON body | `200`, `400`, `401`, `500`, `503` | Simulates `503` outages; otherwise verifies 300s timestamp drift & HMAC-SHA256 |
@@ -177,7 +180,7 @@ All UUID path/query parameters are validated with the PostgreSQL-compatible hex 
 ### Database Schema (`api/schema.sql`)
 - `workspaces(id, name, created_at)` — seeded demo ID: `11111111-1111-1111-1111-111111111111`
 - `endpoints(id, workspace_id, url, secret, is_active, created_at)` — seeded demo ID: `22222222-2222-2222-2222-222222222222` (`http://localhost:4000/mock-target`)
-- `deliveries(id, workspace_id, endpoint_id, event_type, payload, status, attempt_count, max_attempts, next_retry_at, locked_at, created_at)` — `status` constrained to `'pending' | 'processing' | 'retrying' | 'succeeded' | 'dlq'`; indexes: `idx_deliveries_due` (partial), `idx_deliveries_created_id`, `idx_deliveries_status_created_id`
+- `deliveries(id, workspace_id, endpoint_id, event_type, payload, status, attempt_count, max_attempts, idempotency_key, next_retry_at, locked_at, created_at)` — `status` constrained to `'pending' | 'processing' | 'retrying' | 'succeeded' | 'dlq'`; indexes: `idx_deliveries_due` (partial), `idx_deliveries_created_id`, `idx_deliveries_status_created_id`, `idx_deliveries_endpoint_idempotency` (partial unique)
 - `delivery_attempts(id, delivery_id, attempt_number, response_status, response_body, duration_ms, error_message, attempted_at)` — index: `idx_delivery_attempts_attempted_at`
 
 ## Project Structure
@@ -191,7 +194,8 @@ webhook-gateway/
 │   │   ├── db.ts               # Shared pg.Pool; loads api/.env
 │   │   ├── server.ts           # Express API gateway, read APIs, replay, mock chaos/target
 │   │   ├── worker.ts           # SKIP LOCKED consumer, backoff + jitter, DLQ, stale-lock sweeper
-│   │   └── worker.test.ts      # 10 unit tests
+│   │   ├── workerLogic.ts      # Pure DB-free backoff, outcome, truncation & Idempotency-Key helpers
+│   │   └── worker.test.ts      # 13 unit tests
 │   ├── .env.example            # Safe env variable template
 │   ├── package.json
 │   ├── schema.sql              # Tables, CHECK constraint, partial index, demo seed
@@ -225,7 +229,8 @@ webhook-gateway/
 | PostgreSQL `FOR UPDATE SKIP LOCKED` queue | Zero extra infra; transactional enqueue + audit history | High-volume fan-out benefits from Redis/SQS/Kafka plus queue partitioning |
 | Fast-fail permanent `4xx` (`400`–`499` except `408`/`429`) to `dlq` | Avoids wasting retries on invalid auth/payload/URL targets *(implemented)* | Consider per-endpoint retry policies for partners that return non-standard codes |
 | Jitter added after `60s` exponential cap (`60000..61000ms` at attempt 7+) | Prevents flat synchronized bursts at the cap *(implemented)* | Full/equal jitter can further spread large-fleet retries under sustained outages |
-| At-least-once delivery + 2-minute stale-lock sweeper | Prevents orphaned `'processing'` jobs if a worker crashes | Receivers need idempotency keys (e.g. a stable delivery ID header) to deduplicate retries |
+| At-least-once delivery + `X-Webhook-Delivery-Id` + 2-minute stale-lock sweeper | Prevents orphaned `'processing'` jobs if a worker crashes | Receivers can deduplicate retries using the stable `X-Webhook-Delivery-Id` header |
+| Inbound `Idempotency-Key` returns existing row on `(endpoint_id, idempotency_key)` match | Atomic `ON CONFLICT DO NOTHING` prevents duplicate enqueues under concurrency *(implemented)* | Payload-mismatch detection (rejecting reused keys with differing bodies via hash comparison) is deferred |
 | `LIMIT`/`OFFSET` pagination + Page-2 polling pause + dashboard indexes | Simple UI paging with total counts (`Showing X–Y of Z`) and indexed sorts (`idx_deliveries_created_id`, `idx_deliveries_status_created_id`) | Switch to keyset pagination on `(created_at, id)` at very large row counts |
 | `AVG` + `PERCENTILE_CONT` (`p50`/`p95`) latency & process-local `mockFailRate` | Tail-latency visibility with `duration_ms IS NOT NULL` filtering *(implemented)* | Store chaos config in DB for multi-instance APIs; consider approximate sketches at extreme scale |
 | Reset `attempt_count = 0` on replay | Cleanly grants a fresh retry budget (`max_attempts`) | Maintain an immutable monotonic sequence (e.g. `BIGSERIAL`) if strict tie-free ordering is required for same-timestamp inserts |

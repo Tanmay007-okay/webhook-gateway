@@ -27,10 +27,13 @@
   </repo_layout>
 
   <data_flow>
-    1. Event Source sends POST /v1/events with endpointId, eventType, and payload.
+    1. Event Source sends POST /v1/events with endpointId, eventType, payload,
+       and optional Idempotency-Key header (1..128 trimmed chars, no control chars).
     2. API Gateway (server.ts) validates input with zod, inserts a row into
-       deliveries (status='pending'), and returns HTTP 202 Accepted immediately.
-       Never call outbound fetch() inside server.ts ingestion.
+       deliveries (status='pending') — using ON CONFLICT (endpoint_id, idempotency_key)
+       WHERE idempotency_key IS NOT NULL DO NOTHING when a key is supplied —
+       and returns HTTP 202 Accepted immediately (or HTTP 200 with deduplicated: true
+       and the existing id on a duplicate key). Never call outbound fetch() inside server.ts ingestion.
     3. Event Processor (worker.ts) polls PostgreSQL every 1-2s in a transaction
        using FOR UPDATE SKIP LOCKED (LIMIT 10) to atomically claim due rows
        where status IN ('pending','retrying') AND next_retry_at <= NOW(),
@@ -38,8 +41,8 @@
     4. Event Processor serializes JSON.stringify(payload) ONCE into rawBody,
        signs "${timestamp}.${rawBody}" with HMAC-SHA256 using the endpoint secret,
        and POSTs rawBody to endpoint.url with AbortSignal.timeout(10000).
-       Headers: Content-Type: application/json, X-Webhook-Timestamp (Unix seconds),
-       X-Webhook-Signature (hex digest).
+       Headers: Content-Type: application/json, X-Webhook-Delivery-Id (stable delivery UUID),
+       X-Webhook-Timestamp (Unix seconds), X-Webhook-Signature (hex digest).
     5. Every attempt writes an immutable receipt row to delivery_attempts
        (attempt_number, response_status, response_body snippet capped at 2048
        UTF-8 bytes with "... [truncated]", duration_ms, error_message).
@@ -70,6 +73,7 @@
                  event_type TEXT, payload JSONB,
                  status TEXT CHECK IN ('pending','processing','retrying','succeeded','dlq'),
                  attempt_count INT DEFAULT 0, max_attempts INT DEFAULT 5,
+                 idempotency_key TEXT,
                  next_retry_at TIMESTAMPTZ DEFAULT NOW(), locked_at TIMESTAMPTZ,
                  created_at TIMESTAMPTZ DEFAULT NOW())
     - delivery_attempts(id UUID PK, delivery_id UUID FK -> deliveries CASCADE,
@@ -82,6 +86,10 @@
       CREATE INDEX idx_deliveries_created_id ON deliveries (created_at DESC, id DESC);
       CREATE INDEX idx_deliveries_status_created_id ON deliveries (status, created_at DESC, id DESC);
       CREATE INDEX idx_delivery_attempts_attempted_at ON delivery_attempts (attempted_at);
+    - Partial unique idempotency index:
+      CREATE UNIQUE INDEX idx_deliveries_endpoint_idempotency
+        ON deliveries (endpoint_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
     - Seed data: 1 demo workspace + 1 endpoint pointing to http://localhost:4000/mock-target
   </database_schema>
 

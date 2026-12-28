@@ -40,6 +40,7 @@ export interface DeliverySummary {
 
 export interface DeliveryDetail extends DeliverySummary {
   payload: Record<string, unknown>;
+  idempotency_key: string | null;
 }
 
 export interface DeliveryAttempt {
@@ -90,6 +91,13 @@ export interface CreateEventPayload {
 export interface CreateEventResponse {
   id: string;
   status: string;
+  idempotencyKey?: string;
+  deduplicated?: boolean;
+}
+
+export interface CreateEventResult {
+  statusCode: number;
+  data: CreateEventResponse;
 }
 
 export interface ReplayResponse {

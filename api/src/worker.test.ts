@@ -4,10 +4,12 @@ import {
   BACKOFF_BASE_MS,
   BACKOFF_JITTER_MAX_MS,
   BACKOFF_MAX_MS,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_RESPONSE_BODY_BYTES,
   RESPONSE_TRUNCATION_SUFFIX,
   computeBackoffMs,
   decideDeliveryOutcome,
+  parseIdempotencyKey,
   truncateResponseBody,
 } from "./workerLogic";
 
@@ -140,5 +142,30 @@ describe("worker truncateResponseBody", () => {
     assert.ok(truncated.endsWith(RESPONSE_TRUNCATION_SUFFIX));
     assert.ok(Buffer.byteLength(truncated, "utf8") <= MAX_RESPONSE_BODY_BYTES);
     assert.equal(truncated.includes("\uFFFD"), false);
+  });
+});
+
+describe("workerLogic parseIdempotencyKey", () => {
+  it("treats missing header as optional null key", () => {
+    assert.deepEqual(parseIdempotencyKey(undefined), { ok: true, key: null });
+  });
+
+  it("trims valid keys up to 128 characters", () => {
+    assert.deepEqual(parseIdempotencyKey("  ord_4821_v1  "), {
+      ok: true,
+      key: "ord_4821_v1",
+    });
+
+    const maxKey = "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH);
+    assert.deepEqual(parseIdempotencyKey(maxKey), { ok: true, key: maxKey });
+  });
+
+  it("rejects empty, whitespace-only, overlong, array, and CRLF keys", () => {
+    assert.equal(parseIdempotencyKey("").ok, false);
+    assert.equal(parseIdempotencyKey("   \t  ").ok, false);
+    assert.equal(parseIdempotencyKey("k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1)).ok, false);
+    assert.equal(parseIdempotencyKey(["a", "b"]).ok, false);
+    assert.equal(parseIdempotencyKey("bad\r\nkey").ok, false);
+    assert.equal(parseIdempotencyKey("bad\nkey").ok, false);
   });
 });

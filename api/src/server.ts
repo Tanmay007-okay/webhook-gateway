@@ -2,6 +2,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import { pool } from "./db";
 import { isTimestampFresh, verifySignature } from "./crypto";
+import { parseIdempotencyKey } from "./workerLogic";
 
 // Importing ./db first loads api/.env before reading PORT
 const PORT = Number(process.env.PORT ?? 4000);
@@ -221,6 +222,7 @@ app.get("/v1/deliveries/:id", async (req: Request, res: Response, next: NextFunc
       status: string;
       attempt_count: number;
       max_attempts: number;
+      idempotency_key: string | null;
       next_retry_at: string;
       locked_at: string | null;
       created_at: string;
@@ -235,6 +237,7 @@ app.get("/v1/deliveries/:id", async (req: Request, res: Response, next: NextFunc
          d.status,
          d.attempt_count,
          d.max_attempts,
+         d.idempotency_key,
          d.next_retry_at,
          d.locked_at,
          d.created_at
@@ -376,6 +379,13 @@ app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFun
 });
 
 app.post("/v1/events", async (req: Request, res: Response, next: NextFunction) => {
+  // Read req.headers directly so duplicate header arrays are rejected instead of comma-joined.
+  const idempotencyParsed = parseIdempotencyKey(req.headers["idempotency-key"]);
+  if (!idempotencyParsed.ok) {
+    res.status(400).json({ error: idempotencyParsed.error });
+    return;
+  }
+
   const parsed = createEventSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid request body", details: parsed.error.issues });
@@ -383,6 +393,7 @@ app.post("/v1/events", async (req: Request, res: Response, next: NextFunction) =
   }
 
   const { endpointId, eventType, payload } = parsed.data;
+  const idempotencyKey = idempotencyParsed.key;
 
   try {
     const ep = await pool.query<{ id: string; workspace_id: string; is_active: boolean }>(
@@ -395,15 +406,60 @@ app.post("/v1/events", async (req: Request, res: Response, next: NextFunction) =
       return;
     }
 
+    if (idempotencyKey === null) {
+      const inserted = await pool.query<{ id: string; status: string }>(
+        `INSERT INTO deliveries (workspace_id, endpoint_id, event_type, payload, status)
+         VALUES ($1, $2, $3, $4::jsonb, 'pending')
+         RETURNING id, status`,
+        [ep.rows[0].workspace_id, endpointId, eventType, JSON.stringify(payload)]
+      );
+
+      // Respond immediately — never call outbound fetch() inside ingestion
+      res.status(202).json(inserted.rows[0]);
+      return;
+    }
+
     const inserted = await pool.query<{ id: string; status: string }>(
-      `INSERT INTO deliveries (workspace_id, endpoint_id, event_type, payload, status)
-       VALUES ($1, $2, $3, $4::jsonb, 'pending')
+      `INSERT INTO deliveries (workspace_id, endpoint_id, event_type, payload, status, idempotency_key)
+       VALUES ($1, $2, $3, $4::jsonb, 'pending', $5)
+       ON CONFLICT (endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+       DO NOTHING
        RETURNING id, status`,
-      [ep.rows[0].workspace_id, endpointId, eventType, JSON.stringify(payload)]
+      [
+        ep.rows[0].workspace_id,
+        endpointId,
+        eventType,
+        JSON.stringify(payload),
+        idempotencyKey,
+      ]
     );
 
-    // Respond immediately — never call outbound fetch() inside ingestion
-    res.status(202).json(inserted.rows[0]);
+    if (inserted.rowCount === 1) {
+      res.status(202).json({
+        ...inserted.rows[0],
+        idempotencyKey,
+        deduplicated: false,
+      });
+      return;
+    }
+
+    const existing = await pool.query<{ id: string; status: string }>(
+      `SELECT id, status
+       FROM deliveries
+       WHERE endpoint_id = $1 AND idempotency_key = $2`,
+      [endpointId, idempotencyKey]
+    );
+
+    if (!existing.rowCount) {
+      res.status(409).json({ error: "Conflicting delivery state for Idempotency-Key" });
+      return;
+    }
+
+    res.status(200).json({
+      ...existing.rows[0],
+      idempotencyKey,
+      deduplicated: true,
+    });
   } catch (err) {
     next(err);
   }
@@ -508,7 +564,11 @@ app.post("/mock-target", async (req: RawBodyRequest, res: Response, next: NextFu
       return;
     }
 
-    res.status(200).json({ ok: true, received: true });
+    res.status(200).json({
+      ok: true,
+      received: true,
+      deliveryId: req.header("x-webhook-delivery-id") ?? null,
+    });
   } catch (err) {
     next(err);
   }

@@ -2,6 +2,7 @@ import type {
   ChaosResponse,
   CreateEventPayload,
   CreateEventResponse,
+  CreateEventResult,
   DeliveriesResponse,
   DeliveryDetailResponse,
   DeliveryFilters,
@@ -114,14 +115,45 @@ export function getMetricsSummary(
   return requestJson<MetricsSummary>(url, { signal });
 }
 
-export function createEvent(
-  body: CreateEventPayload
-): Promise<CreateEventResponse> {
-  return requestJson<CreateEventResponse>("/v1/events", {
+export async function createEvent(
+  body: CreateEventPayload,
+  idempotencyKey?: string
+): Promise<CreateEventResult> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const trimmedKey = idempotencyKey?.trim();
+  if (trimmedKey) {
+    headers["Idempotency-Key"] = trimmedKey;
+  }
+
+  const response = await fetch("/v1/events", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
+
+  let parsed: unknown = null;
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    parsed = await response.json().catch(() => null);
+  }
+
+  if (!response.ok) {
+    const serverMessage =
+      parsed &&
+      typeof parsed === "object" &&
+      "error" in parsed &&
+      typeof (parsed as { error?: unknown }).error === "string"
+        ? (parsed as { error: string }).error
+        : `Request failed (HTTP ${response.status})`;
+    throw new ApiError(response.status, serverMessage);
+  }
+
+  return {
+    statusCode: response.status,
+    data: parsed as CreateEventResponse,
+  };
 }
 
 export function replayDelivery(id: string): Promise<ReplayResponse> {

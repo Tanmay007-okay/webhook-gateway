@@ -160,6 +160,12 @@ export function DeliveryDrawer({
                   <dt>Endpoint URL</dt>
                   <dd className="mono break-all">{delivery.endpoint_url}</dd>
                 </div>
+                {delivery.idempotency_key && (
+                  <div className="meta-span-2">
+                    <dt>Idempotency Key</dt>
+                    <dd className="mono break-all">{delivery.idempotency_key}</dd>
+                  </div>
+                )}
                 <div>
                   <dt>Created</dt>
                   <dd className="tabular">{formatTimestamp(delivery.created_at)}</dd>

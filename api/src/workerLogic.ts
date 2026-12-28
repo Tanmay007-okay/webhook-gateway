@@ -1,9 +1,49 @@
 export const MAX_RESPONSE_BODY_BYTES = 2_048;
 export const RESPONSE_TRUNCATION_SUFFIX = "... [truncated]";
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 
 export const BACKOFF_BASE_MS = 1_000;
 export const BACKOFF_MAX_MS = 60_000;
 export const BACKOFF_JITTER_MAX_MS = 1_000;
+
+export type IdempotencyKeyResult =
+  | { ok: true; key: string | null }
+  | { ok: false; error: string };
+
+export function parseIdempotencyKey(raw: unknown): IdempotencyKeyResult {
+  if (raw === undefined) {
+    return { ok: true, key: null };
+  }
+
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Idempotency-Key header must be a single string" };
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      error: "Idempotency-Key header must not be empty or whitespace",
+    };
+  }
+
+  if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    return {
+      ok: false,
+      error: `Idempotency-Key header must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`,
+    };
+  }
+
+  // Reject CRLF and ASCII control characters inside the key.
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Idempotency-Key header must not contain control characters",
+    };
+  }
+
+  return { ok: true, key: trimmed };
+}
 
 export type DeliveryOutcome = "succeeded" | "retrying" | "dlq";
 

@@ -246,6 +246,7 @@ async function processDelivery(delivery: ClaimedDelivery): Promise<void> {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "X-Webhook-Delivery-Id": delivery.id,
         "X-Webhook-Timestamp": timestamp,
         "X-Webhook-Signature": signature,
       },
