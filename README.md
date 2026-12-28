@@ -66,7 +66,31 @@ Event ingestion (`server.ts`) never performs outbound `fetch()` calls. The API g
   - List/metrics polling (`2500ms`) runs only when `offset === 0` and tab is visible, pausing on page 2+ to prevent `OFFSET` drift. Drawer polling (`2000ms`) stops on terminal statuses (`succeeded`, `dlq`).
   - `409 Conflict` replay responses display a warning banner and refresh drawer state without crashing.
 
-## Quick Start (Local Windows PowerShell & Docker)
+## Quick Start
+
+### Option A: One-Command Docker Compose (Recommended)
+
+Starts PostgreSQL (`postgres:16-alpine`), API (`:4000`), background worker, and Nginx-served React dashboard (`:5173`) with zero manual `.env` setup:
+
+```powershell
+docker compose up --build
+```
+
+Scale horizontally to multiple `SKIP LOCKED` workers (the `worker` service exposes no host ports):
+
+```powershell
+docker compose up --build --scale worker=4
+```
+
+Stop and remove Compose containers + volume when finished:
+
+```powershell
+docker compose down -v
+```
+
+Open **http://localhost:5173** in your browser. Inside Compose, `docker/initdb/02-docker-demo-endpoint.sql` overrides the seeded demo endpoint URL to `http://api:4000/mock-target` so workers reach it over Compose DNS.
+
+### Option B: Local Windows PowerShell & Docker DB
 
 ### Prerequisites
 - Node.js 20+
@@ -160,6 +184,18 @@ Invoke-RestMethod -Method POST -Uri "http://localhost:5173/v1/events" `
   -ContentType "application/json" `
   -Body '{"endpointId":"22222222-2222-2222-2222-222222222222","eventType":"order.created","payload":{"orderId":"ord_1001","amount":4900}}'
 ```
+
+## Concurrency Benchmark (`SKIP LOCKED`)
+
+Measured with `node bench/run-bench.mjs --workers 1,2,4 --events 200 --sink-delay-ms 40 --concurrency 20` on `2026-12-28` (`11th Gen Intel(R) Core(TM) i5-11400H`, 12 logical cores, Node `v24.19.0`, `postgres:16-alpine`, `WORKER_POLL_MS=1500`, `WORKER_BATCH_SIZE=10`):
+
+| Workers | Events | Drain (s) | Throughput (ev/s) | p50 Lag (ms) | p95 Lag (ms) | Max Lag (ms) | Sink Dupes | DB Dupes | Missing Headers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 200 | 47.29 | 4.2 | 24425 | 46173 | 48321 | 0 | 0 | 0 |
+| 2 | 200 | 23.03 | 8.7 | 11711 | 21898 | 22349 | 0 | 0 | 0 |
+| 4 | 200 | 11.26 | 17.8 | 6991 | 11628 | 11916 | 0 | 0 | 0 |
+
+Zero wire-level or DB duplicate deliveries across all 600 events (~4.24× throughput gain from 1 to 4 workers). See [bench/README.md](./bench/README.md) for metric definitions and how to reproduce.
 
 ## API Reference
 
