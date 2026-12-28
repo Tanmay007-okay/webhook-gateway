@@ -9,7 +9,7 @@ import {
   computeBackoffMs,
   decideDeliveryOutcome,
   truncateResponseBody,
-} from "./worker";
+} from "./workerLogic";
 
 describe("worker computeBackoffMs", () => {
   it("grows exponentially from base 1000ms with deterministic jitter", () => {
