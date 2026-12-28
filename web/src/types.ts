@@ -76,6 +76,8 @@ export interface MetricsSummary {
   };
   successRate: number | null;
   avgLatencyMs: number | null;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
   mockFailRate: number;
 }
 

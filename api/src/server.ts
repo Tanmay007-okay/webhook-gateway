@@ -296,10 +296,11 @@ app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFun
     windowHours !== undefined
       ? "WHERE created_at >= NOW() - make_interval(hours => $1)"
       : "";
-  const attemptWhere =
-    windowHours !== undefined
-      ? "WHERE attempted_at >= NOW() - make_interval(hours => $1)"
-      : "";
+  const attemptConditions: string[] = ["duration_ms IS NOT NULL"];
+  if (windowHours !== undefined) {
+    attemptConditions.push("attempted_at >= NOW() - make_interval(hours => $1)");
+  }
+  const attemptWhere = `WHERE ${attemptConditions.join(" AND ")}`;
 
   try {
     const countsResult = await pool.query<{
@@ -322,8 +323,15 @@ app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFun
       params
     );
 
-    const latencyResult = await pool.query<{ avg_latency_ms: string | null }>(
-      `SELECT AVG(duration_ms) AS avg_latency_ms
+    const latencyResult = await pool.query<{
+      avg_latency_ms: string | null;
+      p50_latency_ms: number | string | null;
+      p95_latency_ms: number | string | null;
+    }>(
+      `SELECT
+         AVG(duration_ms) AS avg_latency_ms,
+         PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms) AS p50_latency_ms,
+         PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_latency_ms
        FROM delivery_attempts
        ${attemptWhere}`,
       params
@@ -335,9 +343,17 @@ app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFun
       terminalCount > 0
         ? Number(((counts.succeeded / terminalCount) * 100).toFixed(1))
         : null;
-    const rawAvgLatency = latencyResult.rows[0].avg_latency_ms;
-    const avgLatencyMs =
-      rawAvgLatency === null ? null : Math.round(Number(rawAvgLatency));
+    const toRoundedInt = (value: number | string | null): number | null => {
+      if (value === null) {
+        return null;
+      }
+      const num = Number(value);
+      return Number.isFinite(num) ? Math.round(num) : null;
+    };
+    const latency = latencyResult.rows[0];
+    const avgLatencyMs = toRoundedInt(latency.avg_latency_ms);
+    const p50LatencyMs = toRoundedInt(latency.p50_latency_ms);
+    const p95LatencyMs = toRoundedInt(latency.p95_latency_ms);
 
     res.status(200).json({
       total: counts.total,
@@ -350,6 +366,8 @@ app.get("/v1/metrics/summary", async (req: Request, res: Response, next: NextFun
       },
       successRate,
       avgLatencyMs,
+      p50LatencyMs,
+      p95LatencyMs,
       mockFailRate,
     });
   } catch (err) {

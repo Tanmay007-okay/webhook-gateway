@@ -51,10 +51,10 @@ Event ingestion (`server.ts`) never performs outbound `fetch()` calls. The API g
   - Outbound HTTP requests run outside DB transactions with `AbortSignal.timeout(10000)`. Attempt inserts and delivery state updates commit together in a transaction after each request.
   - Missing or inactive endpoints transition straight to `'dlq'` with an audit row (`Endpoint not found` / `Endpoint is inactive`).
 - **Backoff with Jitter & Atomic DLQ Replay:**
-  - `computeBackoffMs` calculates `min(60000, min(60000, 1000 * 2^(attemptCount - 1)) + round(random * 1000))` ms (~1s, 2s, 4s, 8s, 16s, 32s, capped at 60s, with `0..1000ms` bounded jitter).
-  - `decideDeliveryOutcome` marks `2xx` (without transport error) as `'succeeded'`, retries all non-`2xx` responses (including `4xx`) and timeout/network errors while `attemptCount < maxAttempts`, and moves rows to `'dlq'` at `maxAttempts`.
+  - `computeBackoffMs` caps the exponential base at `60000ms` first, then adds bounded jitter: `min(60000, 1000 * 2^(attemptCount - 1)) + round(random * 1000)` ms (~1s, 2s, 4s, 8s, 16s, 32s, and `60000..61000ms` at attempt 7+ so jitter remains active past the cap).
+  - `decideDeliveryOutcome` marks `2xx` (without transport error) as `'succeeded'`, fast-fails permanent `4xx` responses (excluding `408` and `429`) straight to `'dlq'`, retries transient `408`/`429`/`5xx` and timeout/network errors while `attemptCount < maxAttempts`, and moves rows to `'dlq'` at `maxAttempts`.
   - `POST /v1/deliveries/:id/replay` executes an atomic `UPDATE deliveries SET status = 'pending', attempt_count = 0, next_retry_at = NOW(), locked_at = NULL WHERE id = $1 AND status = 'dlq'`, returning `409 Conflict` when zero rows update.
-  - Every attempt is appended immutably to `delivery_attempts` and read chronologically via `ORDER BY attempted_at ASC, attempt_number ASC, id ASC`. `response_body` and `error_message` are truncated to `1024` characters via `truncateText`.
+  - Every attempt is appended immutably to `delivery_attempts` and read chronologically via `ORDER BY attempted_at ASC, attempt_number ASC, id ASC`. `truncateResponseBody` caps stored `response_body` to `2048` UTF-8 bytes (preserving Unicode code points) and appends `... [truncated]` when shortened.
 - **Dashboard Safeguards (`web/`):**
   - Same-origin Vite dev proxy forwards `/v1`, `/mock-chaos`, and `/health` to `http://localhost:4000` (no CORS middleware needed in dev).
   - Trigger Event form loads `GET /v1/endpoints?activeOnly=true`; Deliveries filter dropdown loads `activeOnly=false` and labels inactive endpoints `(inactive)`.
@@ -136,7 +136,7 @@ Open **http://localhost:5173** in your browser.
 
 ```powershell
 npm --prefix api run typecheck
-npm --prefix api test              # 13/13 passing (crypto.test.ts + worker.test.ts)
+npm --prefix api test              # 16/16 passing (crypto.test.ts + worker.test.ts)
 npm --prefix web run typecheck
 npm --prefix web run build
 ```
@@ -168,7 +168,7 @@ All UUID path/query parameters are validated with the PostgreSQL-compatible hex 
 | `GET` | `/v1/endpoints` | `?activeOnly=true\|false` (default `true`) | `200`, `400` | Returns `{ endpoints }`; omits `secret` |
 | `GET` | `/v1/deliveries` | `?status=&endpointId=&eventType=&limit=1..100&offset>=0` | `200`, `400` | Returns `{ deliveries, total, limit, offset }`; includes `endpoint_url`, omits `payload` and `secret` |
 | `GET` | `/v1/deliveries/:id` | `:id` UUID | `200`, `400`, `404` | Returns `{ delivery, attempts }` (`payload` included, `secret` omitted; attempts ordered `attempted_at ASC, attempt_number ASC, id ASC`) |
-| `GET` | `/v1/metrics/summary` | `?windowHours=1..168` (optional) | `200`, `400` | Returns `{ total, byStatus, successRate, avgLatencyMs, mockFailRate }` (`null` when empty) |
+| `GET` | `/v1/metrics/summary` | `?windowHours=1..168` (optional) | `200`, `400` | Returns `{ total, byStatus, successRate, avgLatencyMs, p50LatencyMs, p95LatencyMs, mockFailRate }` (`null` when no non-null durations exist) |
 | `POST` | `/v1/events` | `{ endpointId, eventType, payload }` | `202`, `400`, `404` | Inserts `'pending'` row and returns immediately; rejects inactive/unknown endpoints |
 | `POST` | `/v1/deliveries/:id/replay` | `:id` UUID | `200`, `400`, `404`, `409` | Atomic `'dlq'` -> `'pending'` reset (`attempt_count = 0`) |
 | `POST` | `/mock-chaos` | `{ failRate: 0..100 }` | `200`, `400` | Updates in-memory `mockFailRate` for `/mock-target` |
@@ -177,8 +177,8 @@ All UUID path/query parameters are validated with the PostgreSQL-compatible hex 
 ### Database Schema (`api/schema.sql`)
 - `workspaces(id, name, created_at)` — seeded demo ID: `11111111-1111-1111-1111-111111111111`
 - `endpoints(id, workspace_id, url, secret, is_active, created_at)` — seeded demo ID: `22222222-2222-2222-2222-222222222222` (`http://localhost:4000/mock-target`)
-- `deliveries(id, workspace_id, endpoint_id, event_type, payload, status, attempt_count, max_attempts, next_retry_at, locked_at, created_at)` — `status` constrained to `'pending' | 'processing' | 'retrying' | 'succeeded' | 'dlq'`; partial index `idx_deliveries_due` on `(next_retry_at) WHERE status IN ('pending', 'retrying')`
-- `delivery_attempts(id, delivery_id, attempt_number, response_status, response_body, duration_ms, error_message, attempted_at)`
+- `deliveries(id, workspace_id, endpoint_id, event_type, payload, status, attempt_count, max_attempts, next_retry_at, locked_at, created_at)` — `status` constrained to `'pending' | 'processing' | 'retrying' | 'succeeded' | 'dlq'`; indexes: `idx_deliveries_due` (partial), `idx_deliveries_created_id`, `idx_deliveries_status_created_id`
+- `delivery_attempts(id, delivery_id, attempt_number, response_status, response_body, duration_ms, error_message, attempted_at)` — index: `idx_delivery_attempts_attempted_at`
 
 ## Project Structure
 
@@ -191,7 +191,7 @@ webhook-gateway/
 │   │   ├── db.ts               # Shared pg.Pool; loads api/.env
 │   │   ├── server.ts           # Express API gateway, read APIs, replay, mock chaos/target
 │   │   ├── worker.ts           # SKIP LOCKED consumer, backoff + jitter, DLQ, stale-lock sweeper
-│   │   └── worker.test.ts      # 7 unit tests
+│   │   └── worker.test.ts      # 10 unit tests
 │   ├── .env.example            # Safe env variable template
 │   ├── package.json
 │   ├── schema.sql              # Tables, CHECK constraint, partial index, demo seed
@@ -223,13 +223,13 @@ webhook-gateway/
 | Current Choice | Why It Fits Here | At Higher Scale / Trade-off |
 | --- | --- | --- |
 | PostgreSQL `FOR UPDATE SKIP LOCKED` queue | Zero extra infra; transactional enqueue + audit history | High-volume fan-out benefits from Redis/SQS/Kafka plus queue partitioning |
-| Retry all non-`2xx` responses (including `4xx`) until `max_attempts` | Matches `ARCHITECTURE.md` simplicity and bounds loops via `max_attempts` | Fail permanent `4xx` (`400`, `404`, `410`) straight to `dlq` while retrying `408`/`429`/`5xx` |
-| Outer `min(60000, base + jitter)` backoff cap | Keeps delays strictly `<= 60s` and deterministic in tests | At attempt 7+, jitter flattens at `60000ms`; jittering *below* the cap (e.g. equal/full jitter) avoids synchronized bursts |
+| Fast-fail permanent `4xx` (`400`–`499` except `408`/`429`) to `dlq` | Avoids wasting retries on invalid auth/payload/URL targets *(implemented)* | Consider per-endpoint retry policies for partners that return non-standard codes |
+| Jitter added after `60s` exponential cap (`60000..61000ms` at attempt 7+) | Prevents flat synchronized bursts at the cap *(implemented)* | Full/equal jitter can further spread large-fleet retries under sustained outages |
 | At-least-once delivery + 2-minute stale-lock sweeper | Prevents orphaned `'processing'` jobs if a worker crashes | Receivers need idempotency keys (e.g. a stable delivery ID header) to deduplicate retries |
-| `LIMIT`/`OFFSET` pagination + Page-2 polling pause + `idx_deliveries_due` | Simple UI paging with total counts (`Showing X–Y of Z`) | Switch to keyset pagination on `(created_at, id)` and add filter indexes at large row counts |
-| `AVG(duration_ms)` & process-local `mockFailRate` | Lightweight single-node summary query and chaos toggle | Add `PERCENTILE_CONT` (`p50`/`p95`) for tail-latency visibility; store chaos config in DB for multi-instance APIs |
+| `LIMIT`/`OFFSET` pagination + Page-2 polling pause + dashboard indexes | Simple UI paging with total counts (`Showing X–Y of Z`) and indexed sorts (`idx_deliveries_created_id`, `idx_deliveries_status_created_id`) | Switch to keyset pagination on `(created_at, id)` at very large row counts |
+| `AVG` + `PERCENTILE_CONT` (`p50`/`p95`) latency & process-local `mockFailRate` | Tail-latency visibility with `duration_ms IS NOT NULL` filtering *(implemented)* | Store chaos config in DB for multi-instance APIs; consider approximate sketches at extreme scale |
 | Reset `attempt_count = 0` on replay | Cleanly grants a fresh retry budget (`max_attempts`) | Maintain an immutable monotonic sequence (e.g. `BIGSERIAL`) if strict tie-free ordering is required for same-timestamp inserts |
-| `truncateText` slices `response_body` & `error_message` to `1024` chars | Bounds row growth in `delivery_attempts` | Multi-byte UTF-8 characters can exceed 1 KB in bytes; truncate by UTF-8 byte length if strict byte caps are required |
+| UTF-8 byte-safe `truncateResponseBody` (`2048` bytes + `... [truncated]`) | Bounds row size without splitting multi-byte code points *(implemented)* | Offload full response bodies to object storage if full audit payloads are required |
 | Two sequential `SELECT` queries on `GET /v1/deliveries/:id` | Simple and readable for single-delivery inspection | Wrap in a `REPEATABLE READ` snapshot if atomic consistency between delivery status and attempt rows matters during active retries |
 | Open local API (no auth/SSRF guards) | Fast local demo against seeded `/mock-target` | Before multi-tenant production: add API key auth (SHA-256 hashed, RBAC), SSRF egress blocking/allowlists, TLS-only targets, and secret rotation |
 

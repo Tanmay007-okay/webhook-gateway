@@ -64,7 +64,9 @@ export function SummaryCards({ metrics }: SummaryCardsProps) {
         <strong className="kpi-value tabular">
           {formatLatency(metrics ? metrics.avgLatencyMs : null)}
         </strong>
-        <span className="kpi-hint">Across recorded attempts</span>
+        <span className="kpi-hint tabular">
+          {`p50 ${formatLatency(metrics ? metrics.p50LatencyMs : null)} · p95 ${formatLatency(metrics ? metrics.p95LatencyMs : null)}`}
+        </span>
       </div>
     </section>
   );

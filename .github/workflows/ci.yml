@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            api/package-lock.json
+            web/package-lock.json
+
+      - name: Install, typecheck, and test API
+        run: |
+          npm --prefix api ci
+          npm --prefix api run typecheck
+          npm --prefix api test
+
+      - name: Install, typecheck, and build web dashboard
+        run: |
+          npm --prefix web ci
+          npm --prefix web run typecheck
+          npm --prefix web run build
+
+      - name: Syntax-check dev.mjs
+        run: node --check dev.mjs
+
+  schema-check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_only
+          POSTGRES_DB: webhook_gw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d webhook_gw"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load api/schema.sql and verify dashboard indexes
+        env:
+          PGPASSWORD: ci_test_only
+        run: |
+          psql -h 127.0.0.1 -U postgres -d webhook_gw -v ON_ERROR_STOP=1 -f api/schema.sql
+          FOUND=$(psql -h 127.0.0.1 -U postgres -d webhook_gw -tA -c "
+            SELECT COUNT(*) FROM pg_indexes
+            WHERE schemaname = 'public'
+              AND indexname IN (
+                'idx_deliveries_created_id',
+                'idx_deliveries_status_created_id',
+                'idx_delivery_attempts_attempted_at'
+              );
+          ")
+          echo "Verified dashboard indexes: ${FOUND}/3"
+          test "${FOUND}" -eq 3

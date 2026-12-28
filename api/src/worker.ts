@@ -5,7 +5,9 @@ import { signPayload } from "./crypto";
 const DEFAULT_POLL_MS = 1_500;
 const DEFAULT_BATCH_SIZE = 10;
 const REQUEST_TIMEOUT_MS = 10_000;
-const MAX_RESPONSE_BODY_LENGTH = 1_024;
+export const MAX_RESPONSE_BODY_BYTES = 2_048;
+export const RESPONSE_TRUNCATION_SUFFIX = "... [truncated]";
+const MAX_ERROR_MESSAGE_BYTES = 1_024;
 const STALE_LOCK_INTERVAL = "2 minutes";
 
 export const BACKOFF_BASE_MS = 1_000;
@@ -61,12 +63,42 @@ function parsePositiveIntEnv(name: string, fallback: number): number {
   return parsed;
 }
 
-function truncateText(text: string, maxLength: number = MAX_RESPONSE_BODY_LENGTH): string {
-  if (text.length <= maxLength) {
-    return text;
+export function truncateResponseBody(
+  body: string | null,
+  maxBytes: number = MAX_RESPONSE_BODY_BYTES
+): string | null {
+  if (body === null) {
+    return null;
   }
 
-  return text.slice(0, maxLength);
+  if (Buffer.byteLength(body, "utf8") <= maxBytes) {
+    return body;
+  }
+
+  const suffixBytes = Buffer.byteLength(RESPONSE_TRUNCATION_SUFFIX, "utf8");
+  if (maxBytes <= suffixBytes) {
+    return RESPONSE_TRUNCATION_SUFFIX.slice(0, Math.max(0, maxBytes));
+  }
+
+  const budgetBytes = maxBytes - suffixBytes;
+  let usedBytes = 0;
+  let prefix = "";
+
+  // Iterate by Unicode code point so multi-byte UTF-8 sequences and surrogate pairs are never split.
+  for (const char of body) {
+    const charBytes = Buffer.byteLength(char, "utf8");
+    if (usedBytes + charBytes > budgetBytes) {
+      break;
+    }
+    prefix += char;
+    usedBytes += charBytes;
+  }
+
+  return `${prefix}${RESPONSE_TRUNCATION_SUFFIX}`;
+}
+
+function truncateErrorMessage(message: string): string {
+  return truncateResponseBody(message, MAX_ERROR_MESSAGE_BYTES) ?? "";
 }
 
 export function computeBackoffMs(
@@ -78,13 +110,14 @@ export function computeBackoffMs(
     ? Math.min(1, Math.max(0, randomValue))
     : 0;
 
+  // Cap the exponential base at 60s first, then add bounded jitter (60000..61000ms at attempt 7+).
   const exponentialMs = Math.min(
     BACKOFF_MAX_MS,
     BACKOFF_BASE_MS * 2 ** (normalizedAttempt - 1)
   );
   const jitterMs = Math.round(clampedRandom * BACKOFF_JITTER_MAX_MS);
 
-  return Math.min(BACKOFF_MAX_MS, exponentialMs + jitterMs);
+  return exponentialMs + jitterMs;
 }
 
 export function decideDeliveryOutcome({
@@ -102,8 +135,18 @@ export function decideDeliveryOutcome({
     return "succeeded";
   }
 
-  // ARCHITECTURE.md treats any non-2xx failure (including 4xx) and transport/timeout
-  // errors as retryable while attempt_count < max_attempts, then moves to dlq.
+  // Permanent 4xx errors (excluding 408 timeout and 429 rate-limit) fail fast to DLQ.
+  if (
+    !hasError &&
+    responseStatus !== null &&
+    responseStatus >= 400 &&
+    responseStatus < 500 &&
+    responseStatus !== 408 &&
+    responseStatus !== 429
+  ) {
+    return "dlq";
+  }
+
   if (attemptCount < maxAttempts) {
     return "retrying";
   }
@@ -244,7 +287,7 @@ async function processDelivery(delivery: ClaimedDelivery): Promise<void> {
       responseStatus: null,
       responseBody: null,
       durationMs: 0,
-      errorMessage: truncateText(`Failed to load endpoint: ${message}`),
+      errorMessage: truncateErrorMessage(`Failed to load endpoint: ${message}`),
       backoffMs,
     });
     return;
@@ -289,7 +332,7 @@ async function processDelivery(delivery: ClaimedDelivery): Promise<void> {
 
     responseStatus = response.status;
     const bodyText = await response.text();
-    responseBody = bodyText.length > 0 ? truncateText(bodyText) : null;
+    responseBody = bodyText.length > 0 ? truncateResponseBody(bodyText) : null;
 
     if (responseStatus < 200 || responseStatus >= 300) {
       errorMessage = `HTTP ${responseStatus}`;
@@ -299,9 +342,9 @@ async function processDelivery(delivery: ClaimedDelivery): Promise<void> {
     if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
       errorMessage = `Request timed out after ${REQUEST_TIMEOUT_MS}ms`;
     } else if (err instanceof Error) {
-      errorMessage = truncateText(err.message);
+      errorMessage = truncateErrorMessage(err.message);
     } else {
-      errorMessage = truncateText(String(err));
+      errorMessage = truncateErrorMessage(String(err));
     }
   }
 

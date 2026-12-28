@@ -48,6 +48,16 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_due
     ON deliveries (next_retry_at)
     WHERE status IN ('pending', 'retrying');
 
+-- Dashboard read/filter and latency-window indexes
+CREATE INDEX IF NOT EXISTS idx_deliveries_created_id
+    ON deliveries (created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_status_created_id
+    ON deliveries (status, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_attempts_attempted_at
+    ON delivery_attempts (attempted_at);
+
 -- Idempotent demo seed data
 INSERT INTO workspaces (id, name)
 VALUES ('11111111-1111-1111-1111-111111111111', 'Demo Workspace')

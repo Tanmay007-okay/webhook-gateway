@@ -41,13 +41,17 @@
        Headers: Content-Type: application/json, X-Webhook-Timestamp (Unix seconds),
        X-Webhook-Signature (hex digest).
     5. Every attempt writes an immutable receipt row to delivery_attempts
-       (attempt_number, response_status, response_body snippet, duration_ms, error_message).
+       (attempt_number, response_status, response_body snippet capped at 2048
+       UTF-8 bytes with "... [truncated]", duration_ms, error_message).
     6. Retry Handler outcomes:
        - 2xx response -> status='succeeded', locked_at=NULL.
-       - Failure and attempt_count < max_attempts -> status='retrying', locked_at=NULL,
-         next_retry_at = NOW() + min(60000, min(60000, 1000 * 2^(attempt_count - 1)) + round(random(0..1) * 1000)) ms.
-         (Targets roughly 1s, 2s, 4s, 8s, 16s, 32s, capped at 60s, with 0..1000ms bounded jitter to avoid thundering herds.)
-       - Failure and attempt_count >= max_attempts -> status='dlq', locked_at=NULL.
+       - Permanent 4xx (400..499 except 408 and 429) -> status='dlq', locked_at=NULL
+         immediately (do not burn retries on non-retryable client/auth/target errors).
+       - Transient failure (408, 429, 5xx, network/timeout error) and
+         attempt_count < max_attempts -> status='retrying', locked_at=NULL,
+         next_retry_at = NOW() + (min(60000, 1000 * 2^(attempt_count - 1)) + round(random(0..1) * 1000)) ms.
+         (Targets ~1s, 2s, 4s, 8s, 16s, 32s, and 60s–61s at attempt 7+, keeping jitter alive past the cap.)
+       - Transient failure and attempt_count >= max_attempts -> status='dlq', locked_at=NULL.
     7. Manual Replay: POST /v1/deliveries/:id/replay runs an atomic UPDATE guarded
        by WHERE id = $1 AND status = 'dlq' resetting status='pending',
        attempt_count=0, next_retry_at=NOW(), locked_at=NULL. Return 409 Conflict
@@ -74,6 +78,10 @@
     - Partial index:
       CREATE INDEX idx_deliveries_due ON deliveries (next_retry_at)
         WHERE status IN ('pending', 'retrying');
+    - Dashboard & latency indexes:
+      CREATE INDEX idx_deliveries_created_id ON deliveries (created_at DESC, id DESC);
+      CREATE INDEX idx_deliveries_status_created_id ON deliveries (status, created_at DESC, id DESC);
+      CREATE INDEX idx_delivery_attempts_attempted_at ON delivery_attempts (attempted_at);
     - Seed data: 1 demo workspace + 1 endpoint pointing to http://localhost:4000/mock-target
   </database_schema>
 
